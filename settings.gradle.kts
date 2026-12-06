@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "AnkiAITutor"
-include ':app'
+include(":app")
