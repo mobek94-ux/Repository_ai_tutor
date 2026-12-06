@@ -24,22 +24,24 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class AnkiTutorService : AccessibilityService() {
 
     private var windowManager: WindowManager? = null
     private var overlayView: LinearLayout? = null
-    private var overlayParams: WindowManager.LayoutParams? = null
     private var contentScroll: ScrollView? = null
     private var explanationText: TextView? = null
     private var toggleBtn: Button? = null
 
     private var isExpanded = true
     private var lastQuestion = ""
+    private var currentCardText = ""
     private var cachedModel: String? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val executor = Executors.newSingleThreadExecutor()
+    private val executor = Executors.newCachedThreadPool()
+    private val requestCounter = AtomicInteger(0)
     private var pendingRunnable: Runnable? = null
 
     private val ignoredWords = setOf(
@@ -75,10 +77,11 @@ class AnkiTutorService : AccessibilityService() {
             .filter { !it.matches(Regex("^[0-9:+\\-\\s]+$")) }
             .distinct()
             .joinToString("\n")
-            .take(1200)
+            .take(1000)
 
         if (cleaned.length < 10 || cleaned == lastQuestion) return
         lastQuestion = cleaned
+        currentCardText = cleaned
 
         showOverlay("جاري تبسيط السؤال بواسطة Gemini...")
         askGemini(cleaned)
@@ -112,20 +115,26 @@ class AnkiTutorService : AccessibilityService() {
             return
         }
 
+        val reqId = requestCounter.incrementAndGet()
+
         executor.execute {
             try {
-                val prompt = "أنت معلم ذكي ومبسط. اشرح بطاقة أنكي التالية بشرح بسيط ومختصر جداً باللغة العربية (في 3 إلى 5 نقاط أو جمل سهلة الفهم) بدون حشو:\n\n$questionText"
+                val prompt = "أنت معلم ذكي ومبسط. اشرح بطاقة أنكي التالية بشرح بسيط ومختصر جداً باللغة العربية (في 3 إلى 4 نقاط سهلة الفهم) بدون حشو:\n\n$questionText"
 
-                var modelPath = cachedModel ?: "models/gemini-2.5-flash"
+                var modelPath = cachedModel ?: findWorkingModel(apiKey) ?: "models/gemini-2.5-flash"
+                cachedModel = modelPath
+
                 var result = callGenerateContent(modelPath, apiKey, prompt)
 
                 if (result.first == 404) {
                     val discovered = findWorkingModel(apiKey)
-                    if (discovered != null) {
+                    if (discovered != null && discovered != modelPath) {
                         cachedModel = discovered
                         result = callGenerateContent(discovered, apiKey, prompt)
                     }
                 }
+
+                if (reqId != requestCounter.get()) return@execute
 
                 val code = result.first
                 val response = result.second
@@ -141,6 +150,7 @@ class AnkiTutorService : AccessibilityService() {
                         .trim()
                     mainHandler.post { showOverlay(reply) }
                 } else {
+                    lastQuestion = ""
                     val errMsg = try {
                         JSONObject(response).getJSONObject("error").optString("message", response)
                     } catch (_: Exception) {
@@ -151,8 +161,10 @@ class AnkiTutorService : AccessibilityService() {
                     }
                 }
             } catch (e: Exception) {
+                if (reqId != requestCounter.get()) return@execute
+                lastQuestion = ""
                 mainHandler.post {
-                    showOverlay("تعذر الاتصال بـ Gemini: ${e.message}")
+                    showOverlay("تعذر الاتصال بـ Gemini: ${e.message}\nاضغط 🔄 للمحاولة مرة أخرى.")
                 }
             }
         }
@@ -164,19 +176,24 @@ class AnkiTutorService : AccessibilityService() {
             requestMethod = "POST"
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             doOutput = true
-            connectTimeout = 15000
-            readTimeout = 20000
+            connectTimeout = 25000
+            readTimeout = 60000
         }
 
-        val body = JSONObject().put(
-            "contents",
-            JSONArray().put(
-                JSONObject().put(
-                    "parts",
-                    JSONArray().put(JSONObject().put("text", prompt))
+        val body = JSONObject()
+            .put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(JSONObject().put("text", prompt))
+                    )
                 )
             )
-        )
+            .put(
+                "generationConfig",
+                JSONObject().put("maxOutputTokens", 350)
+            )
 
         OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
             it.write(body.toString())
@@ -195,8 +212,8 @@ class AnkiTutorService : AccessibilityService() {
         val url = "https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey"
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 15000
-            readTimeout = 15000
+            connectTimeout = 20000
+            readTimeout = 25000
         }
         val code = conn.responseCode
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
@@ -226,12 +243,16 @@ class AnkiTutorService : AccessibilityService() {
                 !lower.contains("image") &&
                 !lower.contains("tts") &&
                 !lower.contains("audio") &&
-                !lower.contains("robotics")
+                !lower.contains("robotics") &&
+                !lower.contains("thinking") &&
+                !lower.contains("live")
             ) {
                 candidates.add(name)
             }
         }
-        return candidates.firstOrNull { it.lowercase().contains("flash") }
+        return candidates.firstOrNull { it.lowercase().contains("flash-lite") }
+            ?: candidates.firstOrNull { it.lowercase().contains("flash") && !it.lowercase().contains("exp") }
+            ?: candidates.firstOrNull { it.lowercase().contains("flash") }
             ?: candidates.firstOrNull()
     }
 
@@ -264,6 +285,29 @@ class AnkiTutorService : AccessibilityService() {
             textSize = 14f
             setTextColor(Color.parseColor("#38BDF8"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val retryBtn = Button(this).apply {
+            text = "🔄"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            minimumHeight = 0
+            minimumWidth = 0
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0284C7"))
+                cornerRadius = dp(8).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(6) }
+            setOnClickListener {
+                if (currentCardText.isNotEmpty()) {
+                    showOverlay("جاري إعادة المحاولة...")
+                    askGemini(currentCardText)
+                }
+            }
         }
 
         val collapseBtn = Button(this).apply {
@@ -302,6 +346,7 @@ class AnkiTutorService : AccessibilityService() {
         }
 
         header.addView(headerTitle)
+        header.addView(retryBtn)
         header.addView(collapseBtn)
         header.addView(closeBtn)
 
@@ -336,7 +381,6 @@ class AnkiTutorService : AccessibilityService() {
         }
 
         overlayView = container
-        overlayParams = params
         try {
             windowManager?.addView(container, params)
         } catch (_: Exception) {
