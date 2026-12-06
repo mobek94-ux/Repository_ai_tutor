@@ -36,6 +36,7 @@ class AnkiTutorService : AccessibilityService() {
 
     private var isExpanded = true
     private var lastQuestion = ""
+    private var cachedModel: String? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val executor = Executors.newSingleThreadExecutor()
@@ -104,7 +105,7 @@ class AnkiTutorService : AccessibilityService() {
 
     private fun askGemini(questionText: String) {
         val prefs = getSharedPreferences("anki_tutor_prefs", Context.MODE_PRIVATE)
-        val apiKey = prefs.getString("api_key", "")?.trim().orEmpty()
+        val apiKey = prefs.getString("api_key", "")?.replace("\\s+".toRegex(), "").orEmpty()
 
         if (apiKey.isEmpty()) {
             showOverlay("من فضلك افتح تطبيق Anki AI Tutor وأضف Gemini API Key أولاً.")
@@ -113,38 +114,21 @@ class AnkiTutorService : AccessibilityService() {
 
         executor.execute {
             try {
-                val endpoint =
-                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
-                val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                    doOutput = true
-                    connectTimeout = 15000
-                    readTimeout = 20000
-                }
-
                 val prompt = "أنت معلم ذكي ومبسط. اشرح بطاقة أنكي التالية بشرح بسيط ومختصر جداً باللغة العربية (في 3 إلى 5 نقاط أو جمل سهلة الفهم) بدون حشو:\n\n$questionText"
 
-                val body = JSONObject().put(
-                    "contents",
-                    JSONArray().put(
-                        JSONObject().put(
-                            "parts",
-                            JSONArray().put(JSONObject().put("text", prompt))
-                        )
-                    )
-                )
+                var modelPath = cachedModel ?: "models/gemini-2.5-flash"
+                var result = callGenerateContent(modelPath, apiKey, prompt)
 
-                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
-                    it.write(body.toString())
+                if (result.first == 404) {
+                    val discovered = findWorkingModel(apiKey)
+                    if (discovered != null) {
+                        cachedModel = discovered
+                        result = callGenerateContent(discovered, apiKey, prompt)
+                    }
                 }
 
-                val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val response = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use {
-                    it.readText()
-                }
-                conn.disconnect()
+                val code = result.first
+                val response = result.second
 
                 if (code in 200..299) {
                     val json = JSONObject(response)
@@ -157,8 +141,13 @@ class AnkiTutorService : AccessibilityService() {
                         .trim()
                     mainHandler.post { showOverlay(reply) }
                 } else {
+                    val errMsg = try {
+                        JSONObject(response).getJSONObject("error").optString("message", response)
+                    } catch (_: Exception) {
+                        response
+                    }.take(250)
                     mainHandler.post {
-                        showOverlay("خطأ من Gemini (كود $code). تأكد من صحة الـ API Key والإنترنت.")
+                        showOverlay("خطأ من Gemini ($code):\n$errMsg")
                     }
                 }
             } catch (e: Exception) {
@@ -167,6 +156,83 @@ class AnkiTutorService : AccessibilityService() {
                 }
             }
         }
+    }
+
+    private fun callGenerateContent(modelPath: String, apiKey: String, prompt: String): Pair<Int, String> {
+        val endpoint = "https://generativelanguage.googleapis.com/v1beta/$modelPath:generateContent?key=$apiKey"
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            doOutput = true
+            connectTimeout = 15000
+            readTimeout = 20000
+        }
+
+        val body = JSONObject().put(
+            "contents",
+            JSONArray().put(
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", prompt))
+                )
+            )
+        )
+
+        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
+            it.write(body.toString())
+        }
+
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val response = stream?.let {
+            BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { reader -> reader.readText() }
+        } ?: ""
+        conn.disconnect()
+        return Pair(code, response)
+    }
+
+    private fun findWorkingModel(apiKey: String): String? {
+        val url = "https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey"
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15000
+            readTimeout = 15000
+        }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val response = stream?.let {
+            BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { reader -> reader.readText() }
+        } ?: ""
+        conn.disconnect()
+        if (code !in 200..299) return null
+
+        val models = JSONObject(response).optJSONArray("models") ?: return null
+        val candidates = mutableListOf<String>()
+        for (i in 0 until models.length()) {
+            val m = models.getJSONObject(i)
+            val name = m.optString("name", "")
+            val methods = m.optJSONArray("supportedGenerationMethods") ?: continue
+            var supportsGenerate = false
+            for (j in 0 until methods.length()) {
+                if (methods.optString(j) == "generateContent") {
+                    supportsGenerate = true
+                    break
+                }
+            }
+            if (!supportsGenerate) continue
+            val lower = name.lowercase()
+            if (lower.contains("gemini") &&
+                !lower.contains("embedding") &&
+                !lower.contains("image") &&
+                !lower.contains("tts") &&
+                !lower.contains("audio") &&
+                !lower.contains("robotics")
+            ) {
+                candidates.add(name)
+            }
+        }
+        return candidates.firstOrNull { it.lowercase().contains("flash") }
+            ?: candidates.firstOrNull()
     }
 
     private fun showOverlay(text: String) {
